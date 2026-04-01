@@ -1,5 +1,7 @@
 """Unit tests for structured session compaction."""
 
+from langchain_core.messages import AIMessage, HumanMessage
+
 from deepagents.middleware.structured_compaction import (
     COMPACT_CONTINUATION_PREAMBLE,
     COMPACT_DIRECT_RESUME_INSTRUCTION,
@@ -8,6 +10,7 @@ from deepagents.middleware.structured_compaction import (
     format_compact_summary,
     get_compact_continuation_message,
     get_compact_prompt,
+    is_compact_boundary_message,
 )
 
 
@@ -157,3 +160,33 @@ class TestPromptConstantsIntegrity:
 
     def test_resume_instruction_is_non_empty(self):
         assert len(COMPACT_DIRECT_RESUME_INSTRUCTION) > 50
+
+
+class TestIsCompactBoundaryMessage:
+    """Tests for boundary marker detection."""
+
+    def test_detects_summarization_human_message(self):
+        msg = HumanMessage(
+            content="Summary of conversation...",
+            additional_kwargs={"lc_source": "summarization"},
+        )
+        assert is_compact_boundary_message(msg) is True
+
+    def test_rejects_normal_human_message(self):
+        msg = HumanMessage(content="Hello")
+        assert is_compact_boundary_message(msg) is False
+
+    def test_rejects_ai_message(self):
+        msg = AIMessage(content="Response")
+        assert is_compact_boundary_message(msg) is False
+
+    def test_rejects_human_message_with_different_source(self):
+        msg = HumanMessage(
+            content="Some text",
+            additional_kwargs={"lc_source": "other"},
+        )
+        assert is_compact_boundary_message(msg) is False
+
+    def test_handles_non_message_objects(self):
+        assert is_compact_boundary_message("not a message") is False
+        assert is_compact_boundary_message(None) is False

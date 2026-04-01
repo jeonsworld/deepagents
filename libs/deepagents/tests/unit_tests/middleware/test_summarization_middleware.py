@@ -9,11 +9,12 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from langchain.agents.middleware.types import ExtendedModelResponse, ModelRequest, ModelResponse
+from langchain.tools import ToolRuntime
 from langchain_core.exceptions import ContextOverflowError
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
 
 from deepagents.backends.protocol import BackendProtocol, EditResult, FileDownloadResponse, ReadResult, WriteResult
-from deepagents.middleware.summarization import SummarizationMiddleware
+from deepagents.middleware.summarization import SummarizationMiddleware, SummarizationToolMiddleware, _drop_oldest_round
 
 if TYPE_CHECKING:
     from langchain.agents.middleware.types import AgentState
@@ -2559,3 +2560,111 @@ async def test_async_offload_and_summary_run_concurrently() -> None:
     # If sequential, elapsed >= 2 * delay (0.2s). If parallel, elapsed ~ delay.
     # Use 2.5x multiplier to allow for CI scheduling jitter.
     assert elapsed < 2.5 * delay, f"Expected parallel execution (<{2.5 * delay}s) but took {elapsed:.2f}s"
+
+
+class TestDropOldestRound:
+    """Tests for the _drop_oldest_round helper."""
+
+    def test_drops_first_round(self) -> None:
+        msgs: list[BaseMessage] = [
+            HumanMessage(content="round 1"),
+            AIMessage(content="response 1"),
+            HumanMessage(content="round 2"),
+            AIMessage(content="response 2"),
+            HumanMessage(content="round 3"),
+        ]
+        result = _drop_oldest_round(msgs)
+        assert result is not None
+        assert len(result) == 3
+        assert result[0].content == "round 2"
+
+    def test_returns_none_for_single_round(self) -> None:
+        msgs: list[BaseMessage] = [
+            HumanMessage(content="only round"),
+            AIMessage(content="response"),
+        ]
+        assert _drop_oldest_round(msgs) is None
+
+    def test_returns_none_for_empty_list(self) -> None:
+        assert _drop_oldest_round([]) is None
+
+    def test_handles_tool_messages_in_round(self) -> None:
+        msgs: list[BaseMessage] = [
+            HumanMessage(content="round 1"),
+            AIMessage(
+                content="",
+                tool_calls=[{"id": "tc-1", "name": "test", "args": {}}],
+            ),
+            ToolMessage(content="result", tool_call_id="tc-1"),
+            HumanMessage(content="round 2"),
+            AIMessage(content="response 2"),
+        ]
+        result = _drop_oldest_round(msgs)
+        assert result is not None
+        assert len(result) == 2
+        assert result[0].content == "round 2"
+
+
+class TestCompactMetadata:
+    """Tests for compact_metadata in SummarizationEvent."""
+
+    def test_auto_compact_includes_metadata(self) -> None:
+        """Auto compaction should include trigger='auto' and token/message counts."""
+        backend = MockBackend()
+        model = make_mock_model()
+        middleware = SummarizationMiddleware(
+            model=model,
+            backend=backend,
+            trigger=("messages", 4),
+            keep=("messages", 2),
+        )
+        messages = make_conversation_messages(num_old=6, num_recent=2)
+        state = cast("AgentState[Any]", {"messages": messages})
+        runtime = make_mock_runtime()
+
+        with mock_get_config():
+            result, _ = call_wrap_model_call(middleware, state, runtime)
+
+        assert isinstance(result, ExtendedModelResponse)
+        event = result.command.update.get("_summarization_event")
+        assert event is not None
+        metadata = event.get("compact_metadata")
+        assert metadata is not None
+        assert metadata["trigger"] == "auto"
+        assert metadata["messages_summarized"] > 0
+        assert "pre_compact_tokens" in metadata
+
+    def test_manual_compact_metadata_omits_pre_compact_tokens(self) -> None:
+        """Manual compaction metadata should have trigger='manual' and no pre_compact_tokens."""
+        backend = MockBackend()
+        model = make_mock_model()
+        inner = SummarizationMiddleware(
+            model=model,
+            backend=backend,
+            trigger=("messages", 4),
+            keep=("messages", 2),
+        )
+        tool_mw = SummarizationToolMiddleware(inner)
+
+        messages = make_conversation_messages(num_old=6, num_recent=2)
+        summary = "Test summary."
+        runtime = MagicMock(spec=ToolRuntime)
+        runtime.tool_call_id = "tc-compact"
+
+        with mock_get_config():
+            result = tool_mw._build_compact_result(
+                runtime=runtime,
+                to_summarize=messages[:6],
+                summary=summary,
+                file_path="/history/test.md",
+                event=None,
+                cutoff=6,
+            )
+
+        event = result.update.get("_summarization_event")
+        assert event is not None
+        metadata = event.get("compact_metadata")
+        assert metadata is not None
+        assert metadata["trigger"] == "manual"
+        assert metadata["messages_summarized"] == 6
+        assert "pre_compact_tokens" not in metadata

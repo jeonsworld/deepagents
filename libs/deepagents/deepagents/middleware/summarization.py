@@ -89,6 +89,29 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+_MAX_SUMMARY_RETRIES = 2
+"""Maximum number of retries when the summary prompt overflows the context window."""
+
+_MIN_ROUNDS_TO_DROP = 2
+"""Minimum number of conversation rounds required before dropping is possible."""
+
+
+def _drop_oldest_round(messages: list[AnyMessage]) -> list[AnyMessage] | None:
+    """Drop the oldest conversation round from *messages*.
+
+    A "round" starts at a ``HumanMessage`` and extends to (but not including)
+    the next ``HumanMessage``.  Dropping the first round shortens the
+    summarization input so the LLM can retry.
+
+    Returns:
+        The shortened list, or ``None`` if fewer than ``_MIN_ROUNDS_TO_DROP``
+        rounds remain (nothing useful to drop).
+    """
+    boundaries: list[int] = [i for i, m in enumerate(messages) if isinstance(m, HumanMessage)]
+    if len(boundaries) < _MIN_ROUNDS_TO_DROP:
+        return None
+    return messages[boundaries[1] :]
+
 
 class CompactConversationSchema(BaseModel):
     """Input schema for the `compact_conversation` tool."""
@@ -104,6 +127,22 @@ You should use the tool when:
 """
 
 
+class CompactMetadata(TypedDict, total=False):
+    """Metadata recorded when a compaction boundary is created.
+
+    Attributes:
+        trigger: How the compaction was triggered (``"auto"`` or ``"manual"``).
+        pre_compact_tokens: Approximate token count before compaction.
+            Only present for auto compaction; absent for manual compaction
+            where the token count is not readily available.
+        messages_summarized: Number of messages included in the summary.
+    """
+
+    trigger: str
+    pre_compact_tokens: int
+    messages_summarized: int
+
+
 class SummarizationEvent(TypedDict):
     """Represents a summarization event.
 
@@ -111,11 +150,13 @@ class SummarizationEvent(TypedDict):
         cutoff_index: The index in the messages list where summarization occurred.
         summary_message: The HumanMessage containing the summary.
         file_path: Path where the conversation history was offloaded, or None if offload failed.
+        compact_metadata: Optional metadata about the compaction boundary.
     """
 
     cutoff_index: int
     summary_message: HumanMessage
     file_path: str | None
+    compact_metadata: NotRequired[CompactMetadata]
 
 
 class TruncateArgsSettings(TypedDict, total=False):
@@ -334,12 +375,55 @@ class _DeepAgentsSummarizationMiddleware(AgentMiddleware):
         return self._lc_helper._partition_messages(conversation_messages, cutoff_index)
 
     def _create_summary(self, messages_to_summarize: list[AnyMessage]) -> str:
-        """Generate summary for the given messages."""
-        return self._lc_helper._create_summary(messages_to_summarize)
+        """Generate summary with auto-retry on prompt overflow.
+
+        If the LLM rejects the messages as too long, drops the oldest
+        conversation round(s) and retries up to ``_MAX_SUMMARY_RETRIES`` times.
+        Total attempts = 1 initial + up to ``_MAX_SUMMARY_RETRIES`` retries.
+        """
+        messages = messages_to_summarize
+        for attempt in range(_MAX_SUMMARY_RETRIES):
+            try:
+                return self._lc_helper._create_summary(messages)
+            except ContextOverflowError:
+                truncated = _drop_oldest_round(messages)
+                if truncated is None:
+                    raise
+                logger.warning(
+                    "Summary prompt overflow (retry %d/%d), dropped %d messages",
+                    attempt + 1,
+                    _MAX_SUMMARY_RETRIES,
+                    len(messages) - len(truncated),
+                )
+                messages = truncated
+        try:
+            return self._lc_helper._create_summary(messages)
+        except ContextOverflowError:
+            logger.exception("Summary prompt overflow persists after %d retries", _MAX_SUMMARY_RETRIES)
+            raise
 
     async def _acreate_summary(self, messages_to_summarize: list[AnyMessage]) -> str:
-        """Generate summary for the given messages (async)."""
-        return await self._lc_helper._acreate_summary(messages_to_summarize)
+        """Async variant of ``_create_summary`` with auto-retry on overflow."""
+        messages = messages_to_summarize
+        for attempt in range(_MAX_SUMMARY_RETRIES):
+            try:
+                return await self._lc_helper._acreate_summary(messages)
+            except ContextOverflowError:
+                truncated = _drop_oldest_round(messages)
+                if truncated is None:
+                    raise
+                logger.warning(
+                    "Summary prompt overflow (retry %d/%d), dropped %d messages",
+                    attempt + 1,
+                    _MAX_SUMMARY_RETRIES,
+                    len(messages) - len(truncated),
+                )
+                messages = truncated
+        try:
+            return await self._lc_helper._acreate_summary(messages)
+        except ContextOverflowError:
+            logger.exception("Summary prompt overflow persists after %d retries", _MAX_SUMMARY_RETRIES)
+            raise
 
     def _get_backend(
         self,
@@ -958,12 +1042,24 @@ class _DeepAgentsSummarizationMiddleware(AgentMiddleware):
         previous_event = request.state.get("_summarization_event")
         state_cutoff_index = self._compute_state_cutoff(previous_event, cutoff_index)
 
-        # Create new summarization event
+        # Create new summarization event with boundary metadata
         new_event: SummarizationEvent = {
             "cutoff_index": state_cutoff_index,
             "summary_message": new_messages[0],  # The HumanMessage with summary  # ty: ignore[invalid-argument-type]
             "file_path": file_path,
+            "compact_metadata": {
+                "trigger": "auto",
+                "pre_compact_tokens": total_tokens,
+                "messages_summarized": len(messages_to_summarize),
+            },
         }
+
+        logger.info(
+            "Compaction complete: summarized %d messages (%d tokens), preserved %d messages",
+            len(messages_to_summarize),
+            total_tokens,
+            len(preserved_messages),
+        )
 
         # Modify request to use summarized messages
         modified_messages = [*new_messages, *preserved_messages]
@@ -1062,12 +1158,24 @@ class _DeepAgentsSummarizationMiddleware(AgentMiddleware):
         previous_event = request.state.get("_summarization_event")
         state_cutoff_index = self._compute_state_cutoff(previous_event, cutoff_index)
 
-        # Create new summarization event
+        # Create new summarization event with boundary metadata
         new_event: SummarizationEvent = {
             "cutoff_index": state_cutoff_index,
             "summary_message": new_messages[0],  # The HumanMessage with summary  # ty: ignore[invalid-argument-type]
             "file_path": file_path,
+            "compact_metadata": {
+                "trigger": "auto",
+                "pre_compact_tokens": total_tokens,
+                "messages_summarized": len(messages_to_summarize),
+            },
         }
+
+        logger.info(
+            "Compaction complete: summarized %d messages (%d tokens), preserved %d messages",
+            len(messages_to_summarize),
+            total_tokens,
+            len(preserved_messages),
+        )
 
         # Modify request to use summarized messages
         modified_messages = [*new_messages, *preserved_messages]
@@ -1308,7 +1416,16 @@ class SummarizationToolMiddleware(AgentMiddleware):
             "cutoff_index": state_cutoff,
             "summary_message": summary_msg,  # ty: ignore[invalid-argument-type]
             "file_path": file_path,
+            "compact_metadata": {
+                "trigger": "manual",
+                "messages_summarized": len(to_summarize),
+            },
         }
+
+        logger.info(
+            "Manual compaction complete: summarized %d messages",
+            len(to_summarize),
+        )
 
         return Command(
             update={

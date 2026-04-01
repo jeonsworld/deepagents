@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import re
 
+from langchain_core.messages import HumanMessage
+
 COMPACT_CONTINUATION_PREAMBLE = (
     "This session is being continued from a previous conversation that ran "
     "out of context. The summary below covers the earlier portion of the "
@@ -261,3 +263,19 @@ def get_compact_continuation_message(
         base += f"\n{COMPACT_DIRECT_RESUME_INSTRUCTION}"
 
     return base
+
+
+def is_compact_boundary_message(message: object) -> bool:
+    """Check whether a message is a compaction boundary marker.
+
+    Boundary markers are ``HumanMessage`` instances injected by the
+    summarization middleware after compaction.  They carry
+    ``lc_source="summarization"`` in ``additional_kwargs``.
+
+    Args:
+        message: Any LangChain message object.
+
+    Returns:
+        ``True`` if the message is a compaction boundary.
+    """
+    return isinstance(message, HumanMessage) and message.additional_kwargs.get("lc_source") == "summarization"
