@@ -198,6 +198,16 @@ class TestTimestampPruning:
         mw._prune_stale_timestamps([tm])
         assert mw._tool_timestamps == {}
 
+    def test_prunes_when_cardinality_equal_but_ids_differ(self) -> None:
+        """One ID evicted, one new ID added — same count but stale entry must be pruned."""
+        mw = MicroCompactionMiddleware()
+        mw._tool_timestamps = {"tc-old": 10.0, "tc-active": 20.0}
+        _, tm_active = _make_tool_pair("tc-active", "read_file")
+        _, tm_new = _make_tool_pair("tc-new", "grep")
+        mw._prune_stale_timestamps([tm_active, tm_new])
+        assert "tc-old" not in mw._tool_timestamps
+        assert mw._tool_timestamps == {"tc-active": 20.0}
+
     def test_pruning_in_full_pipeline(self) -> None:
         """After compaction clears messages, a subsequent call prunes timestamps."""
         mw = MicroCompactionMiddleware(age_threshold_seconds=0, keep_recent=1)
@@ -330,6 +340,20 @@ class TestClearToolResults:
         assert cleared.tool_call_id == "tc-1"
         assert cleared.name == "read_file"
         assert cleared.id == "tool-tc-1"
+
+    def test_preserves_artifact(self) -> None:
+        """The artifact field must survive clearing."""
+        mw = MicroCompactionMiddleware()
+        tm = ToolMessage(
+            content="big content",
+            tool_call_id="tc-1",
+            name="read_file",
+            id="tm-1",
+            artifact={"full_output": "detailed data"},
+        )
+        result = mw._clear_tool_results([tm], {"tc-1"})
+        assert result[0].content == CLEARED_CONTENT
+        assert result[0].artifact == {"full_output": "detailed data"}
 
     def test_skips_already_cleared(self) -> None:
         mw = MicroCompactionMiddleware()

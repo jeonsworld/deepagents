@@ -101,7 +101,15 @@ class MicroCompactionMiddleware(AgentMiddleware):
         request: ModelRequest,
         handler: Callable[[ModelRequest], ModelResponse | ExtendedModelResponse],
     ) -> ModelResponse | ExtendedModelResponse:
-        """Sync hook: clear old tool results, then delegate to *handler*."""
+        """Clear old tool results before the model call.
+
+        Args:
+            request: The incoming model request.
+            handler: The next handler in the middleware chain.
+
+        Returns:
+            The model response from *handler*, with old tool results cleared.
+        """
         modified = self._apply(request)
         return handler(modified)
 
@@ -110,7 +118,15 @@ class MicroCompactionMiddleware(AgentMiddleware):
         request: ModelRequest,
         handler: Callable[[ModelRequest], Awaitable[ModelResponse | ExtendedModelResponse]],
     ) -> ModelResponse | ExtendedModelResponse:
-        """Async hook: clear old tool results, then delegate to *handler*."""
+        """Clear old tool results before the model call (async).
+
+        Args:
+            request: The incoming model request.
+            handler: The next async handler in the middleware chain.
+
+        Returns:
+            The model response from *handler*, with old tool results cleared.
+        """
         modified = self._apply(request)
         return await handler(modified)
 
@@ -157,7 +173,7 @@ class MicroCompactionMiddleware(AgentMiddleware):
         sessions.
         """
         live_ids = {msg.tool_call_id for msg in messages if isinstance(msg, ToolMessage) and msg.tool_call_id}
-        if len(self._tool_timestamps) > len(live_ids):
+        if not self._tool_timestamps.keys() <= live_ids:
             self._tool_timestamps = {k: v for k, v in self._tool_timestamps.items() if k in live_ids}
 
     def _collect_compactable_ids(self, messages: list[AnyMessage]) -> list[str]:
@@ -229,6 +245,7 @@ class MicroCompactionMiddleware(AgentMiddleware):
                         name=msg.name,
                         status=msg.status,
                         id=msg.id,
+                        artifact=msg.artifact,
                     )
                 )
             else:
