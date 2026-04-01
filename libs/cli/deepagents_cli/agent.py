@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any
 from deepagents import create_deep_agent
 from deepagents.backends import CompositeBackend, LocalShellBackend
 from deepagents.backends.filesystem import FilesystemBackend
-from deepagents.middleware import MemoryMiddleware, SkillsMiddleware
+from deepagents.middleware import MemoryMiddleware, MicroCompactionMiddleware, SkillsMiddleware
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
@@ -1170,6 +1170,7 @@ def create_cli_agent(
 
     from deepagents.middleware.summarization import create_summarization_tool_middleware
 
+    agent_middleware.append(MicroCompactionMiddleware())
     agent_middleware.append(
         create_summarization_tool_middleware(model, composite_backend)
     )
